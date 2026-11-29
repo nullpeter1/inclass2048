@@ -65,7 +65,8 @@ Key handling:
 - Keypresses with `ctrl`, `alt`, `meta`, or `shift` held are ignored.
 - Key auto-repeat (holding a direction) is accepted and produces repeated moves.
 - Input is never locked during an animation. A move that arrives mid-animation applies
-  immediately and tiles re-target from wherever they are.
+  immediately and tiles re-target from wherever they are. The interrupted move's settle
+  step (section 6.2) is applied first, exactly once, before the new move starts.
 
 There are no on-screen direction buttons and no keyboard shortcut for New game.
 
@@ -178,18 +179,91 @@ Timing is "standard" pacing:
 | Spawn scale-in | 120ms | `ease-out` |
 | Invalid-move shake | 180ms | `ease-in-out` |
 
-Implementation:
+No other element animates. There are no transitions on color, score, or layout.
+
+### 6.1 Tile identity
 
 - Tiles are absolutely positioned elements inside the board, placed with
   `transform: translate(x%, y%)` derived from their column and row.
 - Each tile keeps a stable identity across moves, so changing its target position lets a
   CSS `transition` on `transform` animate the slide.
-- On a merge, both source tiles slide onto the destination cell; when the slide finishes,
-  they are replaced by the merged tile, which plays the merge pop
-  (scale 0.9 → 1.06 → 1).
-- The newly spawned tile appears after the slide completes, playing the spawn scale-in
-  (scale 0.5 → 1, opacity 0 → 1).
-- No other element animates. There are no transitions on color, score, or layout.
+- A tile's element is created once and inserted into the board once. For the rest of that
+  tile's life it is never re-created, re-inserted, or moved within the DOM — re-inserting
+  a node restarts its animations, so a tile that is already on the board is only ever
+  mutated in place.
+
+### 6.2 A move has exactly two phases
+
+**Phase 1 — slide, immediately on input.**
+Every tile that moves, including each tile that is about to be absorbed by a merge, gets
+its new target position and slides there. Absorbed tiles stay visible, at full size and
+their old value, for the whole slide; they travel onto the destination cell and come to
+rest under the survivor. During this phase no tile changes value or color, no tile is
+added or removed, and neither the merge pop nor the spawn scale-in plays.
+
+**Phase 2 — settle, one slide duration later.**
+When the slide has finished, and only then:
+
+1. each absorbed tile is removed from the board;
+2. each merge survivor takes its new value and color, and plays the merge pop once
+   (scale 0.9 → 1.06 → 1);
+3. the move's single new tile is inserted and plays the spawn scale-in once
+   (scale 0.5 → 1, opacity 0 → 1);
+4. the win / game-over message is updated.
+
+Phase 2 is a single indivisible step. It never runs in pieces and never runs early.
+
+### 6.3 The settle step runs exactly once per move
+
+This is a correctness requirement, not a stylistic one, and it is where the current build
+is wrong.
+
+Phase 2 is a one-shot action owned by its move. It is scheduled when the slide starts and
+is held in exactly one handle. That handle has three possible outcomes, and each must
+clear it:
+
+| What happens | Required behavior |
+| --- | --- |
+| The timer fires | Run the settle step, and clear the handle as part of running it |
+| Another move arrives first | Cancel the timer, run the pending settle step once, clear the handle, then start the new move |
+| New game | Cancel the timer and clear the handle **without** running the settle step |
+
+The handle must be cleared in the same step that consumes it. In particular, a settle
+step that has already run on its own timer must leave nothing behind that a later input
+could run again.
+
+**The bug this replaces.** In the current build the handle is cleared when a move flushes
+it early, but not when its timer fires normally. A completed settle step therefore stays
+in the handle, and the next direction input flushes it a second time: the merge survivor
+is re-colored and its pop is restarted, and the previous move's spawned tile has its
+scale-in restarted — all of it landing on top of the new move's slide. On screen the
+merged tile appears to bounce twice, the second bounce arriving while the board is
+already sliding again. Rapid input makes it continuous, so most merges look wrong.
+
+Running the settle step twice must be impossible by construction, not merely unlikely.
+Stated from the outside, with no reference to implementation: **for any sequence of
+inputs at any speed, each merge plays exactly one pop, and each spawned tile plays
+exactly one scale-in.** Nothing that happens after a move's settle step may restart that
+move's animations.
+
+### 6.4 Restarting a one-shot animation
+
+The merge pop, the spawn scale-in, and the invalid-move shake are one-shot animations
+driven by a class. Re-adding a class that is already present does not replay an
+animation, so a deliberate replay must remove the class, force a reflow, and re-add it.
+
+Two rules follow:
+
+- Replaying is only ever done at the moment the animation is supposed to start — on a
+  merge survivor in phase 2, on a new tile in phase 2, on the board for an invalid move.
+  It is never done as part of redrawing a tile.
+- Rewriting a tile's classes to change its value or color must not leave a stale one-shot
+  class on the element, and must not be used as a way to trigger one.
+
+An interrupted move still obeys this. When input arrives mid-slide, the pending settle
+step is applied first (its pop and scale-in may be cut short by the new slide, which is
+accepted — see section 3: input is never locked), and the new move then starts from the
+settled board. The interrupted animations are cut off, never queued or repeated.
 
 ## 7. Messages
 
@@ -277,7 +351,8 @@ The build is done when all of the following hold:
 5. `[4, 2, 2, 0]` moved left becomes `[4, 4, 0, 0]` and scores 4.
 6. Every valid move spawns exactly one tile; no invalid move ever spawns one.
 7. An invalid move shakes the board and changes nothing else.
-8. Tiles visibly slide to their destinations; merged tiles pop; spawned tiles scale in.
+8. Tiles visibly slide to their destinations; merged tiles pop; spawned tiles scale in —
+   each exactly once, with the pop and the scale-in starting only after the slide ends.
 9. Reaching 2048 shows `You win!` above the board, and play continues unblocked.
 10. A full board with no adjacent equal pairs shows `Game over!` and ignores direction input.
 11. New game clears the board, score, and message, and leaves best score untouched.
@@ -285,3 +360,5 @@ The build is done when all of the following hold:
 13. Tiles above 2048 render in the 2048 colors.
 14. The layout is usable from 320px wide up, with the board square and never overflowing.
 15. Colors match section 5 exactly.
+16. Holding a direction key, or moving faster than the 150ms slide, never replays a
+    previous move's pop or scale-in: no merged tile bounces twice (section 6.3).
