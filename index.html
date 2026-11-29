@@ -87,10 +87,12 @@ button:focus-visible{outline:2px solid #4e8ac2;outline-offset:2px}
   display:flex;
   align-items:center;
   justify-content:center;
+  z-index:1;
   font-weight:700;
   transition:transform 150ms ease-in-out;
   box-shadow:inset 0 1.5px 0 rgba(255,255,255,.16),inset 0 -2px 0 rgba(0,0,0,.22),0 2px 4px rgba(0,0,0,.30);
 }
+.under{z-index:0}
 .d1{font-size:7.2cqw}
 .d3{font-size:5.8cqw}
 .d4{font-size:4.6cqw}
@@ -245,16 +247,34 @@ button:focus-visible{outline:2px solid #4e8ac2;outline-offset:2px}
     return true;
   }
 
-  function cancelPending(){
-    if (pending) { clearTimeout(pending.timer); pending = null; }
+  // SPEC 6.3 - a move's settle step is one-shot and owned by that move. It lives in
+  // exactly one handle, and the handle is consumed (cleared) by whichever comes first:
+  // its timer firing, the next move flushing it, or New game discarding it. The `done`
+  // flag is what makes a second run impossible rather than merely unlikely.
+  function schedulePending(settle){
+    var handle = {done: false, timer: 0};
+    handle.consume = function(){
+      if (handle.done) return false;
+      handle.done = true;
+      clearTimeout(handle.timer);
+      if (pending === handle) pending = null;
+      return true;
+    };
+    handle.fire = function(){
+      if (handle.consume()) settle();
+    };
+    handle.timer = setTimeout(handle.fire, SLIDE_MS);
+    pending = handle;
   }
 
+  // New game: discard the pending settle step without running it.
+  function cancelPending(){
+    if (pending) pending.consume();
+  }
+
+  // Next input: run the pending settle step once, now, before the new move starts.
   function flushPending(){
-    if (!pending) return;
-    var run = pending.run;
-    clearTimeout(pending.timer);
-    pending = null;
-    run();
+    if (pending) pending.fire();
   }
 
   function move(dir){
@@ -288,6 +308,7 @@ button:focus-visible{outline:2px solid #4e8ac2;outline-offset:2px}
         if (nb && nb.value === t.value && !nb.justMerged) {
           grid[r][c] = null;
           t.r = tr; t.c = tc; t.dead = true;
+          t.el.classList.add("under");
           nb.value *= 2;
           nb.justMerged = true;
           gained += nb.value;
@@ -318,7 +339,8 @@ button:focus-visible{outline:2px solid #4e8ac2;outline-offset:2px}
 
     for (i = 0; i < tiles.length; i++) place(tiles[i]);
 
-    var finish = function(){
+    // SPEC 6.2 phase 2 - one indivisible step, one slide duration later.
+    schedulePending(function(){
       for (var m = 0; m < merges.length; m++) {
         var pair = merges[m];
         pair.absorbed.el.remove();
@@ -332,9 +354,7 @@ button:focus-visible{outline:2px solid #4e8ac2;outline-offset:2px}
         tilesEl.appendChild(fresh.el);
       }
       showMessage();
-    };
-
-    pending = {timer: setTimeout(finish, SLIDE_MS), run: finish};
+    });
   }
 
   function newGame(){
@@ -364,6 +384,13 @@ button:focus-visible{outline:2px solid #4e8ac2;outline-offset:2px}
       cellsEl.appendChild(cell);
     }
   }
+
+  // SPEC 6.4 - a finished one-shot animation leaves no class behind. Tile animation
+  // events bubble to the board, so one listener covers tiles and the board shake.
+  boardEl.addEventListener("animationend", function(e){
+    if (e.target === boardEl) boardEl.classList.remove("shake");
+    else e.target.classList.remove("pop", "spawn");
+  });
 
   window.addEventListener("keydown", function(e){
     if (e.ctrlKey || e.altKey || e.metaKey || e.shiftKey) return;
